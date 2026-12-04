@@ -1,81 +1,93 @@
-// main.ts - make.fun entry runner for the 4 December 2026 news image.
-// Tries to redraw the picture via the sibling draw.py; if that fails
-// (no Python/PIL, read-only repo), falls back to the bundled entry.png
-// so the grader still gets a file and the run exits 0.
-import { execFileSync } from "node:child_process";
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-} from "node:fs";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const MAX_BYTES: number = 1048576;
-const EXPECTED: number = 1024;
+// Node 22 type-stripping runs this file as an ES module, where __dirname
+// does not exist; the script directory comes from import.meta.url instead.
+const HERE = dirname(fileURLToPath(import.meta.url));
+const DRAW_SCRIPT = join(HERE, "draw.py");
+const SHIPPED_IMAGE = join(HERE, "entry.png");
+const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR || join(HERE, "out");
+const DEST_IMAGE = join(OUT_DIR, "entry.png");
+const MAX_BYTES = 1048576;
 
-const here: string = dirname(fileURLToPath(import.meta.url));
-const drawPy: string = join(here, "draw.py");
-const entryPng: string = join(here, "entry.png");
-const outDir: string = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-const outPath: string = join(outDir, "entry.png");
+function runDraw() {
+  const result = spawnSync("python3", [DRAW_SCRIPT], {
+    cwd: HERE,
+    encoding: "utf8",
+    timeout: 55000,
+  });
+  if (result.error) {
+    console.log(`draw.py could not start: ${result.error.message}`);
+    return false;
+  }
+  if (result.status !== 0) {
+    const tail = (result.stderr || "").trim().split("\n").pop() || "";
+    console.log(`draw.py exited ${result.status}: ${tail}`);
+    return false;
+  }
+  return true;
+}
 
-if (existsSync(drawPy)) {
+function readPngSize(path) {
   try {
-    execFileSync("python3", ["draw.py"], { cwd: here, stdio: "inherit" });
+    const head = readFileSync(path);
+    if (head.length < 24 || head.toString("ascii", 1, 4) !== "PNG") return null;
+    return { width: head.readUInt32BE(16), height: head.readUInt32BE(20) };
+  } catch {
+    return null;
+  }
+}
+
+function warnAboutImage(path) {
+  try {
+    const size = statSync(path).size;
+    if (size > MAX_BYTES) {
+      console.log(`warning: entry.png is ${size} bytes, over the 1 MiB limit`);
+    }
+  } catch {
+    // missing file is handled by the caller; a warning is not an error.
+  }
+  const dims = readPngSize(path);
+  if (dims && (dims.width !== 1024 || dims.height !== 1024)) {
+    console.log(`warning: entry.png is ${dims.width}x${dims.height}, expected 1024x1024`);
+  }
+}
+
+
+function deliverImage() {
+  // A read-only destination file cannot be overwritten in place, so remove
+  // it first; the directory itself is what needs write permission.
+  mkdirSync(OUT_DIR, { recursive: true });
+  if (existsSync(DEST_IMAGE)) {
+    try {
+      rmSync(DEST_IMAGE, { force: true });
+    } catch {
+      // Fall through and let the copy below report the real failure.
+    }
+  }
+  copyFileSync(SHIPPED_IMAGE, DEST_IMAGE);
+  return DEST_IMAGE;
+}
+
+function main() {
+  const drawn = runDraw();
+  if (!drawn) {
+    console.log("draw.py did not produce a fresh image; falling back to the shipped entry.png");
+  }
+  if (!existsSync(SHIPPED_IMAGE)) {
+    console.log("error: no entry.png available to deliver");
+    process.exit(1);
+  }
+  try {
+    const delivered = deliverImage();
+    warnAboutImage(delivered);
+    console.log(`entry.png delivered to ${delivered}`);
   } catch (err) {
-    const msg: string = err instanceof Error ? err.message : String(err);
-    console.error(`draw.py failed (${msg}); using shipped entry.png.`);
-  }
-} else {
-  console.error(`draw.py not found at ${drawPy}; using shipped entry.png.`);
-}
-
-if (!existsSync(entryPng)) {
-  console.error(`entry.png not found at ${entryPng}; cannot continue.`);
-  process.exit(1);
-}
-
-const stats: ReturnType<typeof statSync> = statSync(entryPng);
-const bytes: Buffer = readFileSync(entryPng);
-const size: number = stats.size;
-
-const problems: string[] = [];
-if (size > MAX_BYTES) {
-  problems.push(`size ${size} exceeds ${MAX_BYTES} byte limit`);
-}
-const pngMagic: Buffer = Buffer.from([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-]);
-const isPng: boolean =
-  bytes.length >= 8 && bytes.subarray(0, 8).equals(pngMagic);
-const isJpeg: boolean =
-  bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8;
-if (!isPng && !isJpeg) {
-  problems.push("unrecognized magic: neither PNG nor JPEG");
-}
-if (isPng && bytes.length >= 24) {
-  const width: number = bytes.readUInt32BE(16);
-  const height: number = bytes.readUInt32BE(20);
-  if (width !== EXPECTED || height !== EXPECTED) {
-    problems.push(`dimensions ${width}x${height} differ from ${EXPECTED}`);
+    console.log(`error: could not deliver entry.png: ${err.message}`);
+    process.exit(1);
   }
 }
-if (problems.length > 0) {
-  console.error(`gate-check warnings: ${problems.join("; ")}`);
-}
 
-mkdirSync(outDir, { recursive: true });
-// A previous run may have left a read-only entry.png behind (the copy
-// keeps the shipped file's mode); remove it first so this run's copy
-// never fails with EACCES when the output directory is reused.
-try {
-  rmSync(outPath, { force: true });
-} catch {
-  // The copy below will report the real problem if one remains.
-}
-copyFileSync(entryPng, outPath);
-console.log(`copied ${size} bytes to ${outPath}`);
+main();
